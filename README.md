@@ -98,7 +98,7 @@ ls data/sensor.csv
 
 ## 3. Prepare Data
 
-> **Note:** Small data files (n-shot CSVs, quick test CSV) are included in this repo. Large files (`pump_inference.csv`, `pump_raw_labeled.csv`) must be generated locally. You can skip the data prep steps and go directly to [step 4 (Upload)](#4-upload-files) if you already have the pre-built files.
+> **Note:** All data files are included in this repo. Large files (`pump_inference.csv`, `pump_raw_labeled.csv`, `sensor.csv`) are stored via Git LFS. You can skip the data prep steps and go directly to [step 4 (Upload)](#4-upload-files).
 
 > **Requirements:** The data conversion step requires `pandas`. Install with `pip install pandas`.
 
@@ -340,6 +340,26 @@ The evaluation script computes:
 - **2x2 confusion matrix**
 - **Binary metrics** (TP, FP, FN, TN with normal as positive class)
 - **Macro and weighted averages**
+
+#### Quick test results (200 contiguous rows)
+
+```
+  Accuracy:     22.6%
+  Precision:    100% (normal)
+  Recall:       22.6% (normal)
+  F1:           0.369
+
+  Confusion Matrix:
+                   Pred Normal  Pred Not-Normal
+  Actual Normal           31              106
+  Actual Not-Normal        0                0
+```
+
+The contiguous block landed entirely in the `normal` class. The model predicted `not_normal` for most rows — full run results on 204K rows will be more representative.
+
+#### Full run results
+
+Full run pending — results will be updated here.
 
 ## 7. Config Optimization
 
