@@ -373,27 +373,29 @@ The contiguous block landed entirely in the `normal` class. The model predicted 
 
 The model is **extremely conservative** — it catches 99% of actual anomalies but flags most normal data as anomalous (145K false alarms). High anomaly recall is preferred in safety-critical applications, but accuracy is low due to the false alarm rate.
 
-## 7. Config Optimization
+#### Optimized full run results (204K rows, window=16, k=11, euclidean, distance)
 
-```bash
-python 3_batch_jobs/optimize_config.py
+```
+  Accuracy:           76.5%
+
+  Confusion Matrix:
+                      Pred Normal  Pred Not-Normal
+  Actual Normal           154,899        47,953
+  Actual Not-Normal           100         1,618
+
+  Normal:      precision=99.94%, recall=76.4%, F1=0.866
+  Not-normal:  precision=3.3%,   recall=94.2%, F1=0.063
+  Macro F1:    0.464
 ```
 
-**Top 5 by Accuracy (quick test, 200 contiguous rows):**
+The optimized config dramatically improved accuracy from 29.1% to **76.5%** while maintaining strong anomaly recall (94.2%). The shorter window (16 vs 64) better captures the pump sensor's 1-minute interval patterns.
 
-| window | k | metric | weights | Accuracy | F1 |
-|--------|---|--------|---------|----------|-----|
-| 16 | 11 | euclidean | distance | **80.0%** | 0.444 |
-| 16 | 11 | euclidean | uniform | 80.0% | 0.444 |
-| 16 | 7 | euclidean | uniform | 77.8% | 0.438 |
-| 16 | 7 | euclidean | distance | 77.8% | 0.438 |
-| 16 | 5 | euclidean | uniform | 71.9% | 0.418 |
+#### Results comparison
 
-**Key findings:**
-- `window_size=16` dominates — shorter windows work better for pump sensor data (1-minute intervals)
-- Higher `n_neighbors` (k=11) outperforms lower values
-- `euclidean` metric consistently best
-- Quick test accuracy (80%) vs default full run (29%) — significant potential improvement with optimized config
+| Config | Accuracy | Normal Recall | Anomaly Recall | Macro F1 |
+|--------|----------|---------------|----------------|----------|
+| Default (w=64, k=5) | 29.1% | 28.5% | 99.0% | 0.233 |
+| **Optimized (w=16, k=11)** | **76.5%** | **76.4%** | **94.2%** | **0.464** |
 
 ## 7. Config Optimization
 
