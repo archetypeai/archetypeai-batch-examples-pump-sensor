@@ -51,8 +51,8 @@ PARAM_GRID = {
     "weights": ["uniform", "distance"],
 }
 
-# All 52 sensor columns (update if convert_pump_data.py drops any)
-DATA_COLUMNS = [f"sensor_{i:02d}" for i in range(52)]
+# 49 of 52 sensors (sensor_15, sensor_50, sensor_51 dropped for low coverage)
+DATA_COLUMNS = [f"sensor_{i:02d}" for i in range(52) if i not in (15, 50, 51)]
 
 CLASS_NAMES = ["normal", "not_normal"]
 
