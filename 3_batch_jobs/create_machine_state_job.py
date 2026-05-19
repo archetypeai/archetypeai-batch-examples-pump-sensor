@@ -52,7 +52,7 @@ N_SHOT_FILES = [
 JOB_PAYLOAD = {
     "name": "pump-sensor-classification",
     "pipeline_type": "batch",
-    "pipeline_key": "machine-state-job-pipeline",
+    "pipeline_key": "machine-state-classification",
     "inputs": {
         "worker.inference": [
             {"file_id": "pump_inference.csv"}

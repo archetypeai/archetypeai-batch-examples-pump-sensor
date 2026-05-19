@@ -19,7 +19,7 @@ curl -s -X POST "$BASE_URL/batch/jobs" \
   -d '{
     "name": "pump-sensor-classification",
     "pipeline_type": "batch",
-    "pipeline_key": "machine-state-job-pipeline",
+    "pipeline_key": "machine-state-classification",
     "inputs": {
       "worker.inference": [
         {"file_id": "pump_inference.csv"}
@@ -60,7 +60,7 @@ Response:
   "id": "job_...",
   "name": "pump-sensor-classification",
   "pipeline_type": "batch",
-  "pipeline_key": "machine-state-job-pipeline",
+  "pipeline_key": "machine-state-classification",
   "pipeline_version": "0.1.55",
   "status": "PENDING",
   "created_at": "2026-04-08T21:51:56.283818Z",

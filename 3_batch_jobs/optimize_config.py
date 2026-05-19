@@ -79,7 +79,7 @@ def create_job(name: str, config: dict) -> dict:
     payload = {
         "name": name,
         "pipeline_type": "batch",
-        "pipeline_key": "machine-state-job-pipeline",
+        "pipeline_key": "machine-state-classification",
         "inputs": {
             "worker.inference": [{"file_id": INFERENCE_FILE}],
             "worker.n_shots": N_SHOT_FILES,

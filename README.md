@@ -204,7 +204,7 @@ Create and monitor batch jobs via `POST /v0.5/batch/jobs`.
 
 Classifies time-series data using n-shot examples. Uses the Newton foundation model to vectorize data windows, then a KNN classifier to predict class.
 
-**Pipeline key:** `machine-state-job-pipeline`
+**Pipeline key:** `machine-state-classification`
 
 **Model type:** `omega_1_4_base` -- general-purpose model that accepts arbitrary column counts.
 
@@ -250,7 +250,7 @@ curl -s -X POST "$BASE_URL/batch/jobs" \
   -d '{
     "name": "pump-quick-test",
     "pipeline_type": "batch",
-    "pipeline_key": "machine-state-job-pipeline",
+    "pipeline_key": "machine-state-classification",
     "inputs": {
       "worker.inference": [{"file_id": "pump_quick_test_200.csv"}],
       "worker.n_shots": [
