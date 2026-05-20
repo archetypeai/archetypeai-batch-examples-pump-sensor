@@ -31,7 +31,7 @@ JOB_RESPONSE=$(/usr/bin/curl -s -X POST "$BASE_URL/batch/jobs" \
   -d '{
     "name": "pump-sensor-classification-sh",
     "pipeline_type": "batch",
-    "pipeline_key": "machine-state-job-pipeline",
+    "pipeline_key": "machine-state-classification",
     "inputs": {
       "worker.inference": [{"file_id": "pump_inference.csv"}],
       "worker.n_shots": [
