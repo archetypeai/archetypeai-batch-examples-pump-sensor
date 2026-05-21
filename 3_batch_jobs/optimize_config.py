@@ -63,7 +63,7 @@ FIXED_PARAMS = {
     "model_type": "omega_1_4_base",
 }
 
-INFERENCE_FILE = "pump_quick_test_200.csv"
+INFERENCE_FILE = "pump_opt_slice.csv"  # class-balanced contiguous slice (see 1_prepare_data/generate_labels.py)
 N_SHOT_FILES = [
     {"file_id": "pump_normal.csv", "metadata": {"class": "normal"}},
     {"file_id": "pump_not_normal.csv", "metadata": {"class": "not_normal"}},

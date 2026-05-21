@@ -1,7 +1,7 @@
 .env
 .DS_Store
 myenv/
-data/
+data/*
 __pycache__/
 *.pyc
 *.rar
@@ -15,3 +15,4 @@ __pycache__/
 !data/pump_normal.csv
 !data/pump_not_normal.csv
 !data/pump_quick_test_200.csv
+!data/pump_opt_slice.csv

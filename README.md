@@ -19,6 +19,28 @@ Uses the `omega_1_4_base` model with the `/v0.5/batch/jobs` endpoint.
 
 **Quick start:** All small data files are pre-built in `data/` (n-shot CSVs, quick test). Skip to [step 4 (Upload)](#4-upload-files) to get started immediately.
 
+## Recent prep change: contiguous shots
+
+The previous prep used `class_df.sample(n=2000, random_state=42)` to build shot files — rows scattered across the 208,785-row timeline, out of temporal order. Preflight FAILed `timestamp_monotonic` on both shot files, and the inference file ended up with 4,000 random per-row "holes" where shot rows had been pulled (the sliding window silently glues across these). See the [`omega-model-performance`](https://github.com/archetypeai/omega-model-performance) cross-repo writeup for the full pattern across the seven sibling repos.
+
+### What changed
+
+| | Before | After |
+|---|---|---|
+| Shot construction | `class_df.sample(n=2000, random_state=42)` scattered across 208,785 rows | 1,000 consecutive 1-minute rows from a single time-contiguous class run |
+| Inference file | Full labeled CSV minus 4,000 random rows (thousands of micro-holes) | Full labeled CSV minus 2 contiguous shot ranges (2,000 rows total / 2 clean holes) |
+| Optimizer eval target | 200-row `pump_quick_test_200.csv` (single-class contiguous → no F1 signal once shots are contiguous) | New `pump_opt_slice.csv` — 1,606-row class-balanced slice (1,000 normal + 606 not_normal, both time-contiguous) |
+| Preflight | 12 PASS / 0 WARN / 2 FAIL (`timestamp_monotonic` on both shot files) | **9 PASS / 5 WARN / 0 FAIL** |
+
+### Why N_SHOT=1,000 instead of 2,000
+
+The pump dataset has 51 timestamp gaps ranging from 2 minutes to 4.2 days where the recording paused but the label stayed the same. After splitting class runs on label change *and* timestamp delta != 60s (1-min cadence), the longest time-contiguous `not_normal` run is only **1,052 rows**. The previous label-only run-finding would have produced a shot file with a 4-day hidden gap inside it, which the encoder would silently glue across. Capping `N_SHOT` to 1,000 keeps both shots fully within a single clean recording. Equal sizes preserve `class_balance` PASS at 50/50.
+
+The 5 preflight WARNs after this change are all pre-existing data-quality issues, not regressions:
+- `feature_scale` (~4.6–12.4-decade gap): 49 sensors at different physical scales; preflight suggests z-scoring or `--metric cosine`. The 96-combo optimizer's cosine variants already test this lever.
+- `constant_columns` on `pump_not_normal.csv`: 5 sensors (`sensor_05`, `07`, `08`, `09`, `12`) are stuck in the longest not_normal run — likely broken/saturated during the fault episode. Real data, not prep artifact.
+- `nshot_support` "below recommended 2000": the deliberate `N_SHOT=1,000` cap; 937 usable embeddings at `window=64` is still well above the floor.
+
 ## 1. Setup
 
 ```bash
