@@ -41,6 +41,45 @@ The 5 preflight WARNs after this change are all pre-existing data-quality issues
 - `constant_columns` on `pump_not_normal.csv`: 5 sensors (`sensor_05`, `07`, `08`, `09`, `12`) are stuck in the longest not_normal run — likely broken/saturated during the fault episode. Real data, not prep artifact.
 - `nshot_support` "below recommended 2000": the deliberate `N_SHOT=1,000` cap; 937 usable embeddings at `window=64` is still well above the floor.
 
+### Full-run results (206,722 predictions on `pump_inference.csv`)
+
+Both default and optimized configs ran end-to-end on the new contiguous-shot prep, on the staging endpoint (each completed in ~31 minutes).
+
+| Config | Accuracy | Macro F1 | not_normal F1 | not_normal Recall | vs. published random-shot baseline |
+|---|---:|---:|---:|---:|---|
+| **Default** (w=64, k=5, euclidean, uniform) | **0.9906** | **0.8255** | **0.6558** | 0.6832 | was 29.1% / macro F1 0.233 / not_normal F1 **0.023** → **+69.9pp acc** |
+| **Optimized** (w=64, k=11, manhattan, uniform) | **0.9912** | **0.8518** | **0.7081** | **0.8113** | was 76.5% / macro F1 0.464 / not_normal F1 0.063 → **+22.6pp acc** |
+
+**Two structural shifts from prep alone** (same model, same configs):
+
+1. **The 76.5% published "best-known" result is no longer the ceiling.** The new *default* config (no tuning) lands at 99.06% — already beating the old *optimized* winner by +22.6pp accuracy. The old "headline best" was an artifact of random-shot prep masking real performance.
+2. **The optimizer's pick flipped from `w=16` to `w=64`.** Random-shot prep made small windows look attractive (each "window" was actually a stitched chimera of physically-distant moments, so smaller chunks scored "better" on that noise). With contiguous shots, `w=64` is the clear winner — all top 8 configs by macro F1 use `w=64, manhattan`.
+
+The minority class (`not_normal`, ~1.3% base rate at full-inference scale) is the meaningful signal here:
+
+| Metric | Old optimized (random shots) | New default | New optimized |
+|---|---:|---:|---:|
+| not_normal F1 | 0.063 | 0.656 | **0.708** |
+| not_normal recall | 0.942 † | 0.683 | **0.811** |
+| not_normal precision | 0.032 | 0.631 | **0.628** |
+
+† The old prep's high recall (94%) came at near-zero precision (3%) — the model was over-predicting `not_normal` so aggressively that ~32× more healthy windows were flagged as faulty than actual faults. New prep's optimized lands at 81% recall with 63% precision — useful for actual fault detection.
+
+### Why predictions (206,722) ≠ labels (208,785)
+
+```
+Labeled CSV rows ........................ 208,785
+  − Shot ranges excluded from inference ........ 2,000   (interior, by design)
+  = Inference file rows ........................ 206,785
+  − Trailing window (window_size − 1) ............... 63   (tail, mechanical)
+  = Predictions ................................ 206,722   ✓
+```
+
+- **Interior gap (2,000 rows)** — the two contiguous shot blocks (one normal, one not_normal) are deliberately excluded from inference so the model isn't tested on its training examples. Ground truth keeps them.
+- **Trailing gap (`window_size − 1` rows)** — sliding-window inference at `step_size = 1` produces a prediction at the *end* of each window; the last 63 rows (for `w=64`) can't be a window endpoint.
+
+Doesn't bias accuracy/F1 — the evaluator inner-joins on timestamp, so every prediction is checked against ground truth.
+
 ## 1. Setup
 
 ```bash
@@ -379,21 +418,24 @@ The evaluation script computes:
 
 The contiguous block landed entirely in the `normal` class. The model predicted `not_normal` for most rows — full run results on 204K rows will be more representative.
 
-#### Full run results (204K rows, default config: window=64, k=5, euclidean)
+#### Full run results (206,722 predictions, default config: window=64, k=5, euclidean, uniform)
+
+After the contiguous-shot prep change (PR #2):
 
 ```
-  Accuracy:           29.1%
+  Accuracy:    99.06%
 
   Confusion Matrix:
                       Pred Normal  Pred Not-Normal
-  Actual Normal           57,766       145,038
-  Actual Not-Normal           17         1,701
+  Actual Normal           202,916         1,088
+  Actual Not-Normal           861         1,857
 
-  Normal:      precision=99.97%, recall=28.5%, F1=0.443
-  Not-normal:  precision=1.2%,   recall=99.0%, F1=0.023
+  normal:     precision=0.9958, recall=0.9947, F1=0.9952
+  not_normal: precision=0.6306, recall=0.6832, F1=0.6558
+  Macro F1:   0.8255
 ```
 
-The model is **extremely conservative** — it catches 99% of actual anomalies but flags most normal data as anomalous (145K false alarms). High anomaly recall is preferred in safety-critical applications, but accuracy is low due to the false alarm rate.
+For reference, the pre-PR baseline (random-shot prep) on the same default config landed at 29.1% accuracy / not_normal F1 0.023. The 70-point jump came from prep alone — see [Recent prep change](#recent-prep-change-contiguous-shots) and the [Full-run results](#full-run-results-206722-predictions-on-pump_inferencecsv) section above.
 
 ## 7. Config Optimization
 
@@ -414,29 +456,33 @@ This searches over:
 
 **96 combinations** -- jobs run in **parallel batches of 10**, completing in ~30 minutes (vs ~2-3 hours sequential). Supports resume -- re-run after interruption and it skips completed combinations.
 
-### Optimized full run results (204K rows, window=16, k=11, euclidean, distance)
+### Optimized full run results (206,722 predictions, window=64, k=11, manhattan, uniform)
+
+After the contiguous-shot prep change (PR #2), the optimizer's winner shifted from `w=16` to `w=64` (see [Recent prep change](#recent-prep-change-contiguous-shots) above for the structural explanation). Full-run on the new winner:
 
 ```
-  Accuracy:           76.5%
+  Accuracy:    99.12%
 
   Confusion Matrix:
                       Pred Normal  Pred Not-Normal
-  Actual Normal           154,899        47,953
-  Actual Not-Normal           100         1,618
+  Actual Normal           202,699         1,305
+  Actual Not-Normal           513         2,205
 
-  Normal:      precision=99.94%, recall=76.4%, F1=0.866
-  Not-normal:  precision=3.3%,   recall=94.2%, F1=0.063
-  Macro F1:    0.464
+  normal:     precision=0.9975, recall=0.9936, F1=0.9955
+  not_normal: precision=0.6282, recall=0.8113, F1=0.7081
+  Macro F1:   0.8518
 ```
 
-The optimized config dramatically improved accuracy from 29.1% to **76.5%** while maintaining strong anomaly recall (94.2%). The shorter window (16 vs 64) better captures the pump sensor's 1-minute interval patterns.
+### Results comparison (random-shot prep vs contiguous-shot prep)
 
-### Results comparison
+| Config | Accuracy | normal Recall | not_normal Recall | Macro F1 | not_normal F1 |
+|---|---:|---:|---:|---:|---:|
+| Default (w=64, k=5) on **random-shot prep** | 29.1% | 28.5% | 99.0% | 0.233 | 0.023 |
+| Optimized (w=16, k=11, euclidean, distance) on **random-shot prep** | 76.5% | 76.4% | 94.2% † | 0.464 | 0.063 |
+| **Default (w=64, k=5) on contiguous-shot prep** | **99.06%** | 99.5% | 68.3% | **0.826** | **0.656** |
+| **Optimized (w=64, k=11, manhattan, uniform) on contiguous-shot prep** | **99.12%** | 99.4% | **81.1%** | **0.852** | **0.708** |
 
-| Config | Accuracy | Normal Recall | Anomaly Recall | Macro F1 |
-|--------|----------|---------------|----------------|----------|
-| Default (w=64, k=5) | 29.1% | 28.5% | 99.0% | 0.233 |
-| **Optimized (w=16, k=11)** | **76.5%** | **76.4%** | **94.2%** | **0.464** |
+† Old optimized's 94.2% not_normal recall is misleading: precision was 3.3%, so the model was over-flagging by ~30× (only 1 in 30 "not_normal" predictions was actually a fault). The new optimized's 81% recall comes with 63% precision — actually useful for fault detection.
 
 ## Data Attribution
 
