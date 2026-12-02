@@ -1,3 +1,2 @@
-data/pump_raw_labeled.csv filter=lfs diff=lfs merge=lfs -text
 data/sensor.csv filter=lfs diff=lfs merge=lfs -text
-data/pump_inference.csv filter=lfs diff=lfs merge=lfs -text
+data/pump_test.csv filter=lfs diff=lfs merge=lfs -text

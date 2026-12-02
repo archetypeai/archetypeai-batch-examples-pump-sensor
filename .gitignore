@@ -4,15 +4,20 @@ myenv/
 data/*
 __pycache__/
 *.pyc
-*.rar
-*.7z
 *.zip
 /tmp/
+outputs/
+.claude/
 
-# Include small pump n-shot and quick test files (large files must be regenerated locally)
-# Generate large files locally with: python 1_prepare_data/convert_pump_data.py
-#                                    python 1_prepare_data/generate_labels.py
+# Files the example ships (large ones in Git LFS, see .gitattributes)
+!data/sensor.csv
+!data/head/
 !data/pump_normal.csv
 !data/pump_not_normal.csv
-!data/pump_quick_test_200.csv
-!data/pump_opt_slice.csv
+!data/pump_quick_test.csv
+!data/pump_quick_test_truth.csv
+!data/pump_validation.csv
+!data/pump_validation_truth.csv
+!data/pump_test.csv
+!data/pump_test_truth.csv
+!data/pump_zscore_stats.json

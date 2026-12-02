@@ -1,0 +1,16 @@
+segment,first_row,rows,first_timestamp,label,role
+1,0,17155,0,normal,head
+1,17155,945,1029300,not_normal,head
+2,18100,6410,1086000,normal,test
+2,24510,3111,1470600,not_normal,test
+3,27621,41697,1657260,normal,validation
+3,69318,1313,4159080,not_normal,validation
+4,70631,7159,4237860,normal,test
+4,77790,606,4667400,not_normal,test
+5,78396,49644,4703760,normal,head
+5,128040,8391,7682400,not_normal,head
+6,136431,4700,8185860,normal,test
+6,141131,42,8467860,not_normal,test
+7,141173,25267,8470380,normal,validation
+7,166440,76,9986400,not_normal,validation
+8,166516,53804,9990960,normal,test
