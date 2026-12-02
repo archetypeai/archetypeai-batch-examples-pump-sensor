@@ -1,0 +1,5 @@
+segment,first_row,rows,first_timestamp,label,role
+3,0,41697,1657260,normal,validation
+3,41697,1313,4159080,not_normal,validation
+7,43010,25267,8470380,normal,validation
+7,68277,76,9986400,not_normal,validation

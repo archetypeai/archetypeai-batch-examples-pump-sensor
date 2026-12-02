@@ -1,0 +1,3 @@
+segment,first_row,rows,first_timestamp,label,role
+4,0,500,4637400,normal,test
+4,500,606,4667400,not_normal,test
