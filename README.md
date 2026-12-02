@@ -1,517 +1,243 @@
-# Archetype AI Batch Processing Examples (Pump Sensor Data)
+# Machine State with a fine-tuned Omega head: pump sensor failures
 
-End-to-end examples for batch upload, batch inference, and evaluation on the Archetype AI platform using the [Kaggle Pump Sensor Dataset](https://www.kaggle.com/datasets/nphantawee/pump-sensor-data) (220,320 rows, 52 sensor channels, 1-minute intervals, water pump monitoring).
+Detect pump failures in sensor data on the Archetype AI platform. A classification head is fine-tuned on Omega embeddings of two of a water pump's seven failures and the normal operation around them, then used by a Machine State batch job to classify the pump's whole five-month recording as `normal` or `not_normal`: one file of 220,320 rows and 49 sensor channels, scored on failures the head has never seen.
 
-Uses the `omega_1_4_base` model with the `/v0.5/batch/jobs` endpoint.
+```mermaid
+flowchart LR
+    A["Kaggle sensor.csv<br/>220K rows, 7 failures"] -->|"prepare_pump.py<br/>split by failure"| R["Segments 1, 5<br/>head files, n-shots, z-score stats"]
+    A --> V["Segments 3, 7<br/>validation, 68K rows"]
+    A --> T["The whole recording<br/>pump_test.csv, 220K rows"]
+    R --> F["Fine-tuning job<br/>model omega, method head"]
+    F --> K["checkpoint<br/>ckp_…"]
+    K --> M["Machine State batch job<br/>worker.fine_tune_checkpoint"]
+    V -->|choose the head| M
+    T -->|segments 2, 4, 6, 8 scored once| M
+    M --> E["evaluate_results.py<br/>macro-F1, recall per failure, false alarms"]
+```
 
-**What's included:**
-
-| Step | Script | Description |
-|------|--------|-------------|
-| Prepare data | `1_prepare_data/` | Convert pump sensor CSV, generate n-shot/inference splits |
-| Upload | `2_upload/` | Multipart presigned URL upload for large files (Python, shell, curl) |
-| Batch jobs | `3_batch_jobs/` | Machine State classification (binary: normal vs not_normal) |
-| Download | `4_download_outputs/` | Paginated output download via presigned S3 URLs |
-| Evaluate | `5_evaluate/` | Binary confusion matrix, precision/recall/F1 |
-| Optimize | `3_batch_jobs/optimize_config.py` | Grid search over pipeline hyperparameters |
-
-**Pipeline:** Machine State -- classifies sensor windows into 2 classes (normal vs not_normal) using n-shot examples + KNN
-
-**Quick start:** All small data files are pre-built in `data/` (n-shot CSVs, quick test). Skip to [step 4 (Upload)](#4-upload-files) to get started immediately.
-
-## Recent prep change: contiguous shots
-
-The previous prep used `class_df.sample(n=2000, random_state=42)` to build shot files — rows scattered across the 208,785-row timeline, out of temporal order. Preflight FAILed `timestamp_monotonic` on both shot files, and the inference file ended up with 4,000 random per-row "holes" where shot rows had been pulled (the sliding window silently glues across these). See the [`omega-model-performance`](https://github.com/archetypeai/omega-model-performance) cross-repo writeup for the full pattern across the seven sibling repos.
-
-### What changed
-
-| | Before | After |
+| Step | Script | What it does |
 |---|---|---|
-| Shot construction | `class_df.sample(n=2000, random_state=42)` scattered across 208,785 rows | 1,000 consecutive 1-minute rows from a single time-contiguous class run |
-| Inference file | Full labeled CSV minus 4,000 random rows (thousands of micro-holes) | Full labeled CSV minus 2 contiguous shot ranges (2,000 rows total / 2 clean holes) |
-| Optimizer eval target | 200-row `pump_quick_test_200.csv` (single-class contiguous → no F1 signal once shots are contiguous) | New `pump_opt_slice.csv` — 1,606-row class-balanced slice (1,000 normal + 606 not_normal, both time-contiguous) |
-| Preflight | 12 PASS / 0 WARN / 2 FAIL (`timestamp_monotonic` on both shot files) | **9 PASS / 5 WARN / 0 FAIL** |
+| 1. Prepare | `1_prepare_data/prepare_pump.py` | Label the rows, split the recording by failure, z-score, write the files |
+| 2. Upload | `2_upload/upload_files.py` | Multipart upload of the files the jobs read |
+| 3. Fine-tune | `3_fine_tune/create_fine_tune_job.py` | Train an Omega head on the head segments, save the best checkpoint |
+| 4. Classify | `4_batch_job/create_machine_state_job.py` | Machine State job that uses the head |
+| 5. Evaluate | `5_evaluate/evaluate_results.py` | Score the predictions against the labels |
 
-### Why N_SHOT=1,000 instead of 2,000
-
-The pump dataset has 51 timestamp gaps ranging from 2 minutes to 4.2 days where the recording paused but the label stayed the same. After splitting class runs on label change *and* timestamp delta != 60s (1-min cadence), the longest time-contiguous `not_normal` run is only **1,052 rows**. The previous label-only run-finding would have produced a shot file with a 4-day hidden gap inside it, which the encoder would silently glue across. Capping `N_SHOT` to 1,000 keeps both shots fully within a single clean recording. Equal sizes preserve `class_balance` PASS at 50/50.
-
-The 5 preflight WARNs after this change are all pre-existing data-quality issues, not regressions:
-- `feature_scale` (~4.6–12.4-decade gap): 49 sensors at different physical scales; preflight suggests z-scoring or `--metric cosine`. The 96-combo optimizer's cosine variants already test this lever.
-- `constant_columns` on `pump_not_normal.csv`: 5 sensors (`sensor_05`, `07`, `08`, `09`, `12`) are stuck in the longest not_normal run — likely broken/saturated during the fault episode. Real data, not prep artifact.
-- `nshot_support` "below recommended 2000": the deliberate `N_SHOT=1,000` cap; 937 usable embeddings at `window=64` is still well above the floor.
-
-### Full-run results (206,722 predictions on `pump_inference.csv`)
-
-Both default and optimized configs ran end-to-end on the new contiguous-shot prep, on the staging endpoint (each completed in ~31 minutes).
-
-| Config | Accuracy | Macro F1 | not_normal F1 | not_normal Recall | vs. published random-shot baseline |
-|---|---:|---:|---:|---:|---|
-| **Default** (w=64, k=5, euclidean, uniform) | **0.9906** | **0.8255** | **0.6558** | 0.6832 | was 29.1% / macro F1 0.233 / not_normal F1 **0.023** → **+69.9pp acc** |
-| **Optimized** (w=64, k=11, manhattan, uniform) | **0.9912** | **0.8518** | **0.7081** | **0.8113** | was 76.5% / macro F1 0.464 / not_normal F1 0.063 → **+22.6pp acc** |
-
-**Two structural shifts from prep alone** (same model, same configs):
-
-1. **The 76.5% published "best-known" result is no longer the ceiling.** The new *default* config (no tuning) lands at 99.06% — already beating the old *optimized* winner by +22.6pp accuracy. The old "headline best" was an artifact of random-shot prep masking real performance.
-2. **The optimizer's pick flipped from `w=16` to `w=64`.** Random-shot prep made small windows look attractive (each "window" was actually a stitched chimera of physically-distant moments, so smaller chunks scored "better" on that noise). With contiguous shots, `w=64` is the clear winner — all top 8 configs by macro F1 use `w=64, manhattan`.
-
-The minority class (`not_normal`, ~1.3% base rate at full-inference scale) is the meaningful signal here:
-
-| Metric | Old optimized (random shots) | New default | New optimized |
-|---|---:|---:|---:|
-| not_normal F1 | 0.063 | 0.656 | **0.708** |
-| not_normal recall | 0.942 † | 0.683 | **0.811** |
-| not_normal precision | 0.032 | 0.631 | **0.628** |
-
-† The old prep's high recall (94%) came at near-zero precision (3%) — the model was over-predicting `not_normal` so aggressively that ~32× more healthy windows were flagged as faulty than actual faults. New prep's optimized lands at 81% recall with 63% precision — useful for actual fault detection.
-
-### Why predictions (206,722) ≠ labels (208,785)
-
-```
-Labeled CSV rows ........................ 208,785
-  − Shot ranges excluded from inference ........ 2,000   (interior, by design)
-  = Inference file rows ........................ 206,785
-  − Trailing window (window_size − 1) ............... 63   (tail, mechanical)
-  = Predictions ................................ 206,722   ✓
-```
-
-- **Interior gap (2,000 rows)** — the two contiguous shot blocks (one normal, one not_normal) are deliberately excluded from inference so the model isn't tested on its training examples. Ground truth keeps them.
-- **Trailing gap (`window_size − 1` rows)** — sliding-window inference at `step_size = 1` produces a prediction at the *end* of each window; the last 63 rows (for `w=64`) can't be a window endpoint.
-
-Doesn't bias accuracy/F1 — the evaluator inner-joins on timestamp, so every prediction is checked against ground truth.
+**Quick start:** the raw `sensor.csv` and every prepared file, including the whole-recording test file, are in `data/` (the two large ones via Git LFS). After [Setup](#1-setup) you can go straight to [Step 2: Upload](#step-2-upload).
 
 ## 1. Setup
 
 ```bash
-# Clone
-git clone https://github.com/archetypeai/archetypeai-batch-examples-pump-sensor.git
-cd archetypeai-batch-examples-pump-sensor
+git clone https://github.com/archetypeai/batch-example-machine-state-pump-sensor.git
+cd batch-example-machine-state-pump-sensor
+git lfs pull
 
-# Configure credentials
-cp .env.example .env
-# Edit .env with your ATAI_API_KEY and ATAI_API_ENDPOINT
-
-# Create a virtual environment
+cp .env.example .env          # then set ATAI_API_KEY
 python3 -m venv myenv
-
-# Activate it
 source myenv/bin/activate
-
-# Install Python dependencies
-pip install requests pandas
-
-# Deactivate when done
-deactivate
+pip install requests
 ```
+
+`.env` holds `ATAI_API_KEY` and `ATAI_API_ENDPOINT` (`.env.example` points at production, `https://platform.u1.archetypeai.app`). A variable already exported in your shell takes precedence over `.env`, and the scripts warn when that happens.
+
+The upload, fine-tune and batch job scripts take `--background [LOG]`: the script keeps running after you close the terminal, keeps a Mac awake, and writes to a log under `outputs/logs/`.
 
 ## 2. Dataset
 
-These examples use the [Kaggle Pump Sensor Dataset](https://www.kaggle.com/datasets/nphantawee/pump-sensor-data), a public benchmark for predictive maintenance of water pumps. The dataset contains 220,320 rows of sensor readings at 1-minute intervals from April to August 2018, with 52 sensor channels and a machine status label.
+The [pump sensor dataset](https://www.kaggle.com/datasets/nphantawee/pump-sensor-data) on Kaggle holds the readings of 52 sensors on one water pump serving a small, remote area, recorded once a minute from 2018-04-01 to 2018-08-31 (220,320 rows), with the pump's status. The pump failed 7 times in that period.
 
-### Why Pump Monitoring Matters
+| Status | Rows | Label |
+|---|---:|---|
+| `NORMAL` | 205,836 | `normal` |
+| `BROKEN` | 7 | `not_normal` |
+| `RECOVERING` | 14,477 | `not_normal` |
 
-Water pumps are critical infrastructure components in municipal water systems, industrial cooling, and agricultural irrigation. Unexpected pump failures can lead to service disruptions, water damage, and costly emergency repairs. Continuous monitoring with automated anomaly detection enables:
+Each failure is one `BROKEN` row followed by `RECOVERING` rows until the pump is back to normal. Both are `not_normal` here; 7 `BROKEN` rows are too few to learn as a class of their own. The recording has no time gaps.
 
-1. **Predictive maintenance** -- detect degradation patterns before catastrophic failure
-2. **Reduced downtime** -- schedule repairs during planned maintenance windows
-3. **Cost savings** -- avoid emergency call-outs and secondary damage from pump failures
-4. **Water infrastructure reliability** -- maintain continuous water supply for communities
+**Channels.** `sensor_15` is empty. `sensor_50` is missing from Jul 9 to the end (35% of rows) and `sensor_51` for 11 days in June, so both are dropped too. That leaves 49 channels (`sensor_00`–`sensor_49` without `sensor_15`). The other sensors have short gaps, mostly where a sensor drops out during a failure; those are filled with the last reading, which is what a live system would have.
 
-### Binary Classification: normal vs not_normal
+**Segments.** Segment *k* is failure *k* plus the normal operation before it, back to the end of failure *k* − 1; segment 8 is the normal operation after the last failure.
 
-The raw dataset has three machine status values:
+| Segment | Dates | Normal rows | Failure rows | Role |
+|---:|---|---:|---:|---|
+| 1 | Apr 1 – Apr 13 | 17,155 | 945 | Head |
+| 2 | Apr 13 – Apr 20 | 6,410 | 3,111 | Test |
+| 3 | Apr 20 – May 20 | 41,697 | 1,313 | Validation |
+| 4 | May 20 – May 25 | 7,159 | 606 | Test |
+| 5 | May 25 – Jul 4 | 49,644 | 8,391 | Head |
+| 6 | Jul 4 – Jul 8 | 4,700 | 42 | Test |
+| 7 | Jul 8 – Jul 25 | 25,267 | 76 | Validation |
+| 8 | Jul 25 – Aug 31 | 53,804 | – | Test |
 
-| Status | Count | Mapped Label |
-|--------|-------|-------------|
-| NORMAL | 205,836 | `normal` |
-| RECOVERING | 14,477 | `not_normal` |
-| BROKEN | 7 | `not_normal` |
+## 3. Steps
 
-We simplify to a binary classification task: detecting whether the pump is operating normally or exhibiting any anomalous behavior (recovering from failure or actively broken).
+### Step 1: Prepare the data
 
-### Sensor Channels
-
-The dataset has 52 sensor columns (`sensor_00` through `sensor_51`). The converter script checks each sensor for >95% data coverage and selects those with good coverage. Most sensors have full coverage; some (e.g., `sensor_15`) have significant missing values and are dropped.
-
-After dropping rows with NaN in selected sensor columns, the final dataset contains the selected sensor columns, a Unix epoch timestamp, and the binary label.
-
-| Column | Description |
-|--------|-------------|
-| `timestamp` | Unix epoch (seconds since 1970-01-01) |
-| `sensor_00` | Sensor channel 0 |
-| `sensor_01` | Sensor channel 1 |
-| ... | ... |
-| `sensor_51` | Sensor channel 51 |
-| `label` | `normal` or `not_normal` |
-
-### Download
-
-The pump sensor dataset is hosted on Kaggle. Download it and place the CSV in the `data/` directory:
-
-1. Go to [kaggle.com/datasets/nphantawee/pump-sensor-data](https://www.kaggle.com/datasets/nphantawee/pump-sensor-data)
-2. Download `sensor.csv`
-3. Place it at `data/sensor.csv`
+`data/sensor.csv` is the Kaggle file as downloaded (also at the [Kaggle page](https://www.kaggle.com/datasets/nphantawee/pump-sensor-data)).
 
 ```bash
-ls data/sensor.csv
-# data/sensor.csv (118 MB)
+python 1_prepare_data/prepare_pump.py        # ~30 s; --input PATH for another copy of sensor.csv
 ```
 
-## 3. Prepare Data
+The recording is split **by failure**, so every failure the test scores is one the head never saw:
 
-> **Note:** All data files are included in this repo. Large files (`pump_inference.csv`, `pump_raw_labeled.csv`, `sensor.csv`) are stored via Git LFS. You can skip the data prep steps and go directly to [step 4 (Upload)](#4-upload-files).
+| Role | Segments | Rows | Used for |
+|---|---|---|---|
+| Head training | 1, 5 | 66,799 normal (one file per day), 9,336 failure (one file per failure) | Training the head |
+| Head validation | 3 | 41,697 normal, 1,313 failure | The fine-tune's own checkpoint selection |
+| N-shot files | 5 | 1,000 rows of each class, from the middle of the longest normal stretch and of failure 5 | Required by the job (see Step 4) |
+| Validation | 3, 7 | 66,964 normal, 1,389 failure | Choosing the head and window |
+| Test | 2, 4, 6, 8 | 72,073 normal, 3,759 failure | Scored once, at the end |
 
-> **Requirements:** The data conversion step requires `pandas`. Install with `pip install pandas`.
+Segment 3 is both the fine-tune's own validation data and part of the validation set, so validation scores lean slightly optimistic; the test segments are used for nothing else. Every channel is z-scored with the mean and standard deviation of the normal rows of segments 1 and 5 (`pump_zscore_stats.json`). Timestamps are seconds since 2018-04-01 00:00.
 
-### Step 1: Convert pump sensor CSV
+| File | Rows | Contents |
+|---|---:|---|
+| `sensor.csv` | 220,320 | The Kaggle data (Git LFS) |
+| `head/pump_head_train_normal_s<segment>_d<day>.csv` | 47 files | Head training data, one day of normal operation each |
+| `head/pump_head_train_not_normal_f<failure>.csv` | 945, 8,391 | Head training data, one failure each |
+| `head/pump_head_val_*.csv` | 30 files | The fine-tune's own validation data (segment 3) |
+| `pump_normal.csv`, `pump_not_normal.csv` | 1,000 each | N-shot files |
+| `pump_quick_test.csv` | 1,106 | The 500 minutes before failure 4, then failure 4 |
+| `pump_validation.csv` | 68,353 | Segments 3 and 7 |
+| `pump_test.csv` | 220,320 | The whole recording (Git LFS) |
+| `pump_<input>_truth.csv` | | One row per piece (one label within one segment) of each of the three files above: first row, row count, first timestamp, label and role |
+
+### Step 2: Upload
 
 ```bash
-python 1_prepare_data/convert_pump_data.py
+python 2_upload/upload_files.py           # head files, n-shots, quick test, validation (~77 MB)
+python 2_upload/upload_files.py --full    # also pump_test.csv (88 MB)
 ```
 
-Reads `data/sensor.csv`, selects sensor columns with >95% coverage, converts timestamps to Unix epoch, maps machine status to binary labels, and drops rows with NaN.
+A file's name becomes its file id. If a file of that name is already uploaded with the same size, it is skipped. If the size differs, the script stops: rerun with `--replace` to delete the old copy and upload again, otherwise jobs would read the old data.
 
-Output files:
-
-| File | Description |
-|------|-------------|
-| `pump_raw_labeled.csv` | All rows with: timestamp, selected sensors, label |
-
-### Step 2: Generate n-shot files and split data
+### Step 3: Fine-tune the head
 
 ```bash
-python 1_prepare_data/generate_labels.py
+python 3_fine_tune/create_fine_tune_job.py --seed 0    # ~5 min
 ```
 
-Samples 2,000 rows per class for n-shot examples, puts remaining rows into inference, and draws a 200-row contiguous quick test block.
-
-Output files:
-
-| File | Rows | Description | In Repo? |
-|------|------|-------------|----------|
-| `pump_normal.csv` | 2,000 | N-shot: normal operation | Yes |
-| `pump_not_normal.csv` | 2,000 | N-shot: anomalous operation | Yes |
-| `pump_inference.csv` | Remaining | Batch inference (no label) | No (generate locally) |
-| `pump_quick_test_200.csv` | 200 | Quick test -- contiguous block (no label) | Yes |
-
-Notes:
-- 2,000 n-shot rows per class
-- N-shot samples are excluded from inference and quick test files
-- Random seed is fixed (42) for reproducibility
-
-> **Important: Contiguous quick test sampling.** The quick test file uses a contiguous block of 200 consecutive rows, NOT randomly sampled individual rows. This is critical because the omega model relies on temporal structure in sliding windows. Random sampling destroys temporal ordering and produces meaningless results. If you create your own quick test data for other use cases, always sample contiguous time-series blocks.
-
-### Workflow
-
-```
-1. Upload 2 n-shot example files (pump_normal.csv, pump_not_normal.csv)
-2. Upload inference data (pump_inference.csv)
-3. Run Machine State batch job to classify into normal / not_normal
-4. Download outputs and evaluate predictions
+```json
+POST /api/fine-tuning/jobs
+{
+  "model": "omega",
+  "seed": 0,
+  "method": {"type": "head", "head": {
+    "hyperparameters": {"batch_size": 32, "n_epochs": 30},
+    "reader": {"window_size": 64, "step_size": 4, "data_columns": ["sensor_00", "...", "sensor_49"]}
+  }},
+  "training_files":   [{"type": "n_shot", "file_id": "pump_head_train_normal_s1_d01.csv", "label": "normal",     "format": "csv"},
+                       {"type": "n_shot", "file_id": "pump_head_train_not_normal_f1.csv", "label": "not_normal", "format": "csv"}, "..."],
+  "validation_files": [{"type": "n_shot", "file_id": "pump_head_val_normal_s3_d01.csv",   "label": "normal",     "format": "csv"}, "..."]
+}
 ```
 
-## 4. Upload Files
+The Omega encoder stays frozen; only a small head on top of its embeddings is trained. The job saves a checkpoint each time its validation score improves, so the highest step is the best. Its id goes to `data/checkpoint_id.txt`, which Step 4 uses.
 
-The multipart upload uses a 3-step presigned URL flow:
-
-```
-1. POST /v0.5/files/uploads/initiate     -> server returns presigned S3 URLs
-2. PUT  each part to presigned URL        -> upload directly to S3, collect ETags
-3. POST /v0.5/files/uploads/{id}/complete -> finalize with ETags
-```
-
-The server automatically selects `simple` (single PUT) or `multipart` (chunked) strategy based on file size.
-
-Upload all prepared files:
-
-### Python
+**Heads vary a lot by seed here**, so train a few and keep the one that scores best on the validation segments (see [Results](#4-results)). Checkpoints belong to your organization, so you fine-tune your own.
 
 ```bash
-# N-shot files (2 classes)
-python 2_upload/upload_multipart.py data/pump_normal.csv
-python 2_upload/upload_multipart.py data/pump_not_normal.csv
-
-# Inference data
-python 2_upload/upload_multipart.py data/pump_inference.csv
-
-# Quick test (200-row sample)
-python 2_upload/upload_multipart.py data/pump_quick_test_200.csv
+python 3_fine_tune/create_fine_tune_job.py --seed 2 --tag s2                    # saves data/checkpoint_id_s2.txt
+python 4_batch_job/create_machine_state_job.py --input validation --tag s2
+python 5_evaluate/evaluate_results.py --input validation --tag s2
 ```
 
-### Shell Script
+### Step 4: Classify with the head
 
 ```bash
-chmod +x 2_upload/upload_multipart.sh
-
-# N-shot files (2 classes)
-for CLASS in normal not_normal; do
-  ./2_upload/upload_multipart.sh data/pump_${CLASS}.csv
-done
-
-# Inference and quick test
-./2_upload/upload_multipart.sh data/pump_inference.csv
-./2_upload/upload_multipart.sh data/pump_quick_test_200.csv
+python 4_batch_job/create_machine_state_job.py                                       # quick test, 1,106 rows (~1 min)
+python 4_batch_job/create_machine_state_job.py --input validation                    # 68,353 rows (~10 min)
+python 4_batch_job/create_machine_state_job.py --input test --tag s2 --background    # 220,320 rows (~32 min)
 ```
 
-### curl Commands
+The head is attached on `worker.fine_tune_checkpoint`:
 
-Step-by-step curl commands for manual execution. See [2_upload/upload_multipart_curl.md](2_upload/upload_multipart_curl.md).
-
-## 5. Batch Jobs
-
-Create and monitor batch jobs via `POST /v0.5/batch/jobs`.
-
-### Machine State Job Pipeline
-
-Classifies time-series data using n-shot examples. Uses the Newton foundation model to vectorize data windows, then a KNN classifier to predict class.
-
-**Pipeline key:** `machine-state-classification`
-
-**Model type:** `omega_1_4_base` -- general-purpose model that accepts arbitrary column counts.
-
-**Input ports:**
-- `worker.inference` -- files to classify
-- `worker.n_shots` -- labeled example files with `metadata.class` (2 files for 2 classes)
-
-**Config:**
-```yaml
-worker:
-  parallelism: 1
-  config:
-    model_type: "omega_1_4_base"
-    batch_size: 32
-    reader_config:
-      data_columns:
-        - "sensor_00"
-        - "sensor_01"
-        - "sensor_02"
-        - ... (52 sensor columns)
-        - "sensor_51"
-      timestamp_column: "timestamp"
-      window_size: 64
-      step_size: 1
-    classifier_config:
-      n_neighbors: 5
-      metric: "euclidean"
-      weights: "uniform"
-      normalize_embeddings: false
-    flush_every_n_iteration: 150
+```json
+POST /api/batch/jobs
+{
+  "pipeline_type": "batch",
+  "pipeline_key": "machine-state-classification",
+  "inputs": {
+    "worker.inference": [{"file_id": "pump_test.csv"}],
+    "worker.n_shots": [
+      {"file_id": "pump_normal.csv",     "metadata": {"class": "normal"}},
+      {"file_id": "pump_not_normal.csv", "metadata": {"class": "not_normal"}}
+    ],
+    "worker.fine_tune_checkpoint": [{"kind": "checkpoint", "checkpoint_id": "ckp_...", "metadata": {}}]
+  },
+  "parameters": {"worker": {"parallelism": 1, "config": {
+    "model_type": "omega_1_5_base",
+    "reader_config": {"window_size": 64, "step_size": 1, "timestamp_column": "timestamp", "data_columns": ["sensor_00", "..."]},
+    "classifier_config": {"n_neighbors": 5, "metric": "euclidean", "weights": "uniform"},
+    "batch_size": 32,
+    "flush_every_n_iteration": 1000
+  }}}
+}
 ```
 
-**Prerequisites:** Upload files first (see [step 4](#4-upload-files)). The scripts reference files by name on the platform.
+- Inference costs about 8.7 ms per window with 49 channels, so the whole recording at step 1 (220K windows, one per minute of data) takes about 32 minutes.
+- `window_size` must match the window the head was trained on; the script reads it from `data/finetune_window.txt`.
+- `worker.n_shots` is required even with a checkpoint; the head ignores it.
+- A job whose checkpoint isn't loaded can still complete, and its output looks the same. The script checks the job's events for `Loading fine-tuned configuration` and stops if it's missing.
+- The output is a CSV of `timestamp,Prediction`, one row per window, where `timestamp` is the window's first row. A long output repeats the header row about every 475K rows ([PLDEV-2973](https://linear.app/archetype-ai/issue/PLDEV-2973)); Step 5 skips those rows.
 
-#### Quick test (200-row sample)
+`--knn` runs the same job without the checkpoint, classifying by a k-nearest-neighbour vote over the n-shot files. Use it for comparison.
 
-Uses `pump_quick_test_200.csv` with the same 2 n-shot files -- fast way to verify the pipeline works:
+### Step 5: Evaluate
 
 ```bash
-curl -s -X POST "$BASE_URL/batch/jobs" \
-  -H "Authorization: Bearer $ATAI_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "pump-quick-test",
-    "pipeline_type": "batch",
-    "pipeline_key": "machine-state-classification",
-    "inputs": {
-      "worker.inference": [{"file_id": "pump_quick_test_200.csv"}],
-      "worker.n_shots": [
-        {"file_id": "pump_normal.csv", "metadata": {"class": "normal"}},
-        {"file_id": "pump_not_normal.csv", "metadata": {"class": "not_normal"}}
-      ]
-    },
-    "parameters": {
-      "worker": {
-        "parallelism": 1,
-        "config": {
-          "batch_size": 32,
-          "classifier_config": {"metric": "euclidean", "n_neighbors": 5, "normalize_embeddings": false, "weights": "uniform"},
-          "flush_every_n_iteration": 150,
-          "model_type": "omega_1_4_base",
-          "reader_config": {
-            "data_columns": ["sensor_00","sensor_01","sensor_02","sensor_03","sensor_04","sensor_05","sensor_06","sensor_07","sensor_08","sensor_09","sensor_10","sensor_11","sensor_12","sensor_13","sensor_14","sensor_16","sensor_17","sensor_18","sensor_19","sensor_20","sensor_21","sensor_22","sensor_23","sensor_24","sensor_25","sensor_26","sensor_27","sensor_28","sensor_29","sensor_30","sensor_31","sensor_32","sensor_33","sensor_34","sensor_35","sensor_36","sensor_37","sensor_38","sensor_39","sensor_40","sensor_41","sensor_42","sensor_43","sensor_44","sensor_45","sensor_46","sensor_47","sensor_48","sensor_49"],
-            "step_size": 1,
-            "timestamp_column": "timestamp",
-            "window_size": 64
-          }
-        }
-      }
-    }
-  }'
+python 5_evaluate/evaluate_results.py --input validation
+python 5_evaluate/evaluate_results.py --input test --tag s2
+python 5_evaluate/evaluate_results.py --input validation --compare    # head vs the KNN baseline
 ```
 
-#### Full run
+Window *k* covers input rows *k* × step to *k* × step + 63, so each prediction is matched to its rows by position (and its timestamp checked) using `pump_<input>_truth.csv`. A window is scored only if all its rows carry one label within one segment, and in the whole-recording file only if that segment is a test segment. The script prints accuracy, the confusion matrix, per-class precision, recall and F1, macro-F1, the false-alarm rate (normal windows called `not_normal`) and recall per failure. About 95% of rows are `normal`, so macro-F1 and recall per failure matter more than accuracy: always answering `normal` would already score 95%.
 
-Uses `pump_inference.csv`:
+## 4. Results
 
-**Python:**
-```bash
-python 3_batch_jobs/create_machine_state_job.py
-```
+Production, `omega_1_5_base`.
 
-**Shell:**
-```bash
-chmod +x 3_batch_jobs/create_machine_state_job.sh
-./3_batch_jobs/create_machine_state_job.sh
-```
+**Choosing the head (validation segments, step 1):**
 
-**curl:**
-See [3_batch_jobs/create_machine_state_job_curl.md](3_batch_jobs/create_machine_state_job_curl.md) for the full curl walkthrough.
+| Head | Window | Macro-F1 | Not-normal recall | False alarms | Failure 3 recall | Failure 7 recall |
+|---|---:|---:|---:|---:|---:|---:|
+| Seed 0 | 64 | 0.895 | 76.6% | 0.31% | 77% | 31% |
+| Seed 1 | 64 | 0.928 | 87.2% | 0.30% | 87% | 77% |
+| **Seed 2** | **64** | **0.951** | **90.5%** | **0.18%** | **90%** | **100%** |
+| Seed 0 | 32 | 0.861 | 77.1% | 0.69% | 79% | 24% |
 
-### Monitoring Jobs
+68,101 scored windows at window 64; failure 7 is only 76 minutes long, so it has 13 windows. Unlike on TEP, the seed matters here: macro-F1 spans 0.895 to 0.951. A 32-minute window is worse than 64. A 128-minute window was not tried, because failure 7 would then have no window inside it. Seed 2 at window 64 is used below.
 
-```bash
-# Check status (PENDING -> RUNNING -> COMPLETED / FAILED / CANCELLED)
-curl -s "$BASE_URL/batch/jobs/$JOB_ID" -H "Authorization: Bearer $ATAI_API_KEY"
+**The whole recording (test segments scored once, step 1):**
 
-# View events/logs
-curl -s "$BASE_URL/batch/jobs/$JOB_ID/events" -H "Authorization: Bearer $ATAI_API_KEY"
+The whole `pump_test.csv` (all five months, 220,320 rows) in one job: 220,257 windows in 1,913 s (32 min). Only windows inside the test segments (2, 4, 6 and 8) are scored.
 
-# List all jobs
-curl -s "$BASE_URL/batch/jobs" -H "Authorization: Bearer $ATAI_API_KEY"
-```
-
-### Downloading Outputs
-
-Job outputs are available via `GET /v0.5/batch/jobs/{job_id}/outputs` which returns paginated output metadata with presigned S3 download URLs (1-hour expiry, no auth needed).
-
-```bash
-python 4_download_outputs/download_outputs.py <job_id> outputs/
-# or
-./4_download_outputs/download_outputs.sh <job_id> outputs/
-```
-
-See also: [4_download_outputs/download_outputs_curl.md](4_download_outputs/download_outputs_curl.md)
-
-## 6. Evaluation
-
-Compare Machine State predictions against ground truth labels with binary metrics.
-
-**Prerequisite:** Generate labels first (see [step 1 of data prep](#step-1-convert-pump-sensor-csv)):
-```bash
-python 1_prepare_data/convert_pump_data.py
-```
-
-```bash
-python 5_evaluate/evaluate_results.py <job_id>
-```
-
-The evaluation script computes:
-- **Overall accuracy**
-- **Per-class precision, recall, F1** for normal and not_normal
-- **2x2 confusion matrix**
-- **Binary metrics** (TP, FP, FN, TN with normal as positive class)
-- **Macro and weighted averages**
-
-#### Quick test results (200 contiguous rows)
-
-```
-  Accuracy:     22.6%
-  Precision:    100% (normal)
-  Recall:       22.6% (normal)
-  F1:           0.369
-
-  Confusion Matrix:
-                   Pred Normal  Pred Not-Normal
-  Actual Normal           31              106
-  Actual Not-Normal        0                0
-```
-
-The contiguous block landed entirely in the `normal` class. The model predicted `not_normal` for most rows — full run results on 204K rows will be more representative.
-
-#### Full run results (206,722 predictions, default config: window=64, k=5, euclidean, uniform)
-
-After the contiguous-shot prep change (PR #2):
-
-```
-  Accuracy:    99.06%
-
-  Confusion Matrix:
-                      Pred Normal  Pred Not-Normal
-  Actual Normal           202,916         1,088
-  Actual Not-Normal           861         1,857
-
-  normal:     precision=0.9958, recall=0.9947, F1=0.9952
-  not_normal: precision=0.6306, recall=0.6832, F1=0.6558
-  Macro F1:   0.8255
-```
-
-For reference, the pre-PR baseline (random-shot prep) on the same default config landed at 29.1% accuracy / not_normal F1 0.023. The 70-point jump came from prep alone — see [Recent prep change](#recent-prep-change-contiguous-shots) and the [Full-run results](#full-run-results-206722-predictions-on-pump_inferencecsv) section above.
-
-## 7. Config Optimization
-
-You can improve results by optimizing the Machine State pipeline config. The optimizer script runs a grid search over key hyperparameters using the 200-row quick test dataset:
-
-```bash
-python 3_batch_jobs/optimize_config.py
-```
-
-This searches over:
-
-| Parameter | Values | Description |
-|-----------|--------|-------------|
-| `window_size` | 16, 32, 64, 128 | Data points per classification window |
-| `n_neighbors` | 3, 5, 7, 11 | KNN neighbors for classification |
-| `metric` | euclidean, cosine, manhattan | Distance metric |
-| `weights` | uniform, distance | KNN weight function |
-
-**96 combinations** -- jobs run in **parallel batches of 10**, completing in ~30 minutes (vs ~2-3 hours sequential). Supports resume -- re-run after interruption and it skips completed combinations.
-
-### Optimized full run results (206,722 predictions, window=64, k=11, manhattan, uniform)
-
-After the contiguous-shot prep change (PR #2), the optimizer's winner shifted from `w=16` to `w=64` (see [Recent prep change](#recent-prep-change-contiguous-shots) above for the structural explanation). Full-run on the new winner:
-
-```
-  Accuracy:    99.12%
-
-  Confusion Matrix:
-                      Pred Normal  Pred Not-Normal
-  Actual Normal           202,699         1,305
-  Actual Not-Normal           513         2,205
-
-  normal:     precision=0.9975, recall=0.9936, F1=0.9955
-  not_normal: precision=0.6282, recall=0.8113, F1=0.7081
-  Macro F1:   0.8518
-```
-
-### Results comparison (random-shot prep vs contiguous-shot prep)
-
-| Config | Accuracy | normal Recall | not_normal Recall | Macro F1 | not_normal F1 |
+| Head | Accuracy | Normal recall | Not-normal recall | Macro-F1 | False alarms |
 |---|---:|---:|---:|---:|---:|
-| Default (w=64, k=5) on **random-shot prep** | 29.1% | 28.5% | 99.0% | 0.233 | 0.023 |
-| Optimized (w=16, k=11, euclidean, distance) on **random-shot prep** | 76.5% | 76.4% | 94.2% † | 0.464 | 0.063 |
-| **Default (w=64, k=5) on contiguous-shot prep** | **99.06%** | 99.5% | 68.3% | **0.826** | **0.656** |
-| **Optimized (w=64, k=11, manhattan, uniform) on contiguous-shot prep** | **99.12%** | 99.4% | **81.1%** | **0.852** | **0.708** |
+| Seed 2 | 98.8% | 99.8% | 79.3% | 0.928 | 0.24% |
 
-† Old optimized's 94.2% not_normal recall is misleading: precision was 3.3%, so the model was over-flagging by ~30× (only 1 in 30 "not_normal" predictions was actually a fault). The new optimized's 81% recall comes with 63% precision — actually useful for fault detection.
+| Actual / predicted | normal | not_normal |
+|---|---:|---:|
+| normal | 71,646 | 175 |
+| not_normal | 742 | 2,849 |
 
-## Data Attribution
+75,412 scored windows (861 span a label change or segment boundary, 143,984 are in head or validation segments and not scored).
 
-The pump sensor data used in these examples is from the [Kaggle Pump Sensor Dataset](https://www.kaggle.com/datasets/nphantawee/pump-sensor-data), publicly available on Kaggle.
+| Failure | Length | Windows | Recall |
+|---:|---:|---:|---:|
+| 2 | 3,111 min | 3,048 | 84% |
+| 4 | 606 min | 543 | 52% |
+| 6 | 42 min | – | shorter than the window, not scored |
 
-## API Reference
+Normal operation is classified almost perfectly: 175 false alarms in 71,821 normal windows (0.24%), including the 37-day tail after the last failure. Failures the head never saw are caught less reliably: 84% of failure 2 and about half of failure 4, so the test's macro-F1 (0.928) sits below validation's (0.951). The head is trained on only two failures.
 
-### Files API
+The job's status record reported `failed_inputs: 1`, although its events say every window succeeded (`Processed 220,257 items (220,257 success, 0 failed)`), the output is complete and the head was loaded. `create_machine_state_job.py` prints such a record as a warning and still checks the head.
 
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/v0.5/files/uploads/initiate` | POST | Initiate upload, get presigned URLs |
-| `{presigned_url}` | PUT | Upload part directly to S3 |
-| `/v0.5/files/uploads/{upload_id}/complete` | POST | Finalize upload with ETags |
-| `/v0.5/files/uploads/{upload_id}/abort` | POST | Cancel in-progress upload |
-| `/v0.5/files` | POST | Simple upload (< 255 MB) |
-| `/v0.5/files/info` | GET | List file storage summary |
-| `/v0.5/files/metadata` | GET | List all file metadata |
+## Data attribution
 
-### Batch Jobs API
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/v0.5/batch/jobs` | POST | Create a batch job |
-| `/v0.5/batch/jobs` | GET | List all jobs |
-| `/v0.5/batch/jobs/{job_id}` | GET | Get job status |
-| `/v0.5/batch/jobs/{job_id}/events` | GET | Get job events/logs |
-| `/v0.5/batch/jobs/{job_id}/outputs` | GET | List output artifacts (paginated, presigned URLs) |
+Pump sensor data from [pump_sensor_data](https://www.kaggle.com/datasets/nphantawee/pump-sensor-data) (version 1, 2019), published on Kaggle by UnknownClass (`nphantawee`), who credits a friend's team that maintains the pump for sharing it. Kaggle lists the dataset's license as **Unknown**: its terms of reuse are not stated. `data/sensor.csv` is the file as published.
 
 ## License
 
-Apache 2.0
+The code is licensed under [Apache 2.0](LICENSE). The dataset is subject to its own terms; see [Data attribution](#data-attribution).
